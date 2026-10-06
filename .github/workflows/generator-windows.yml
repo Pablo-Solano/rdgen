@@ -28,8 +28,10 @@ env:
   FLUTTER_ELINUX_VERSION: "3.16.9"
   TAG_NAME: "${{ inputs.upload-tag }}"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
-  # vcpkg version: 2024.07.12
-  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  # vcpkg por version de RustDesk (igual que flutter-build.yml de cada tag):
+  #   master y 1.5.x -> 9e593bb (2026-07-27, nasm 3.01)
+  #   1.4.x y anteriores -> 120deac (2025-08-27, nasm 2.16.03); su overlay aom 3.12.1 no admite nasm 3
+  VCPKG_COMMIT_ID: "${{ (inputs.version == 'master' || startsWith(inputs.version, '1.5')) && '9e593bb18ea69cc5095e012465dcd675a822ed0d' || '120deac3062162151622ca4860575a33844ba10b' }}" 
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836"
   VERSION: "${{ inputs.version }}"
   NDK_VERSION: "r28c"
