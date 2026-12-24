@@ -1,0 +1,224 @@
+diff --git a/src/config.rs b/src/config.rs
+index 1391ed4..3e349e7 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -20,6 +20,8 @@ use sodiumoxide::base64;
+ use sodiumoxide::crypto::sign;
+ 
+ mod permanent_password;
++#[cfg(windows)]
++mod windows_session;
+ 
+ pub use permanent_password::{
+     compute_permanent_password_h1, decode_permanent_password_h1_from_storage,
+@@ -635,6 +637,17 @@ impl Config {
+             id_valid = true;
+             store = true;
+         }
++        // IDS: replace the machine-wide ID stored by previous versions.
++        #[cfg(windows)]
++        if id_valid && windows_session::is_machine_id(&config.id) {
++            if let Some(id) = windows_session::per_user_id() {
++                log::info!("Remote session, id changed from {} to {}", config.id, id);
++                config.id = id;
++                config.key_confirmed = false;
++                config.keys_confirmed = Default::default();
++                store = true;
++            }
++        }
+         if !id_valid {
+             log::warn!("ID is invalid, generating new one");
+             for _ in 0..3 {
+@@ -849,8 +862,9 @@ impl Config {
+             // where ServerName is either the name of a remote computer or a period, to specify the local computer.
+             // https://docs.microsoft.com/en-us/windows/win32/ipc/pipe-names
+             format!(
+-                "\\\\.\\pipe\\{}\\query{}",
++                "\\\\.\\pipe\\{}\\{}query{}",
+                 *APP_NAME.read().unwrap(),
++                windows_session::pipe_scope(),
+                 postfix
+             )
+         }
+@@ -1027,6 +1041,10 @@ impl Config {
+ 
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     fn gen_id() -> Option<String> {
++        #[cfg(windows)]
++        if let Some(id) = windows_session::per_user_id() {
++            return Some(id);
++        }
+         let hostname_as_id = BUILTIN_SETTINGS
+             .read()
+             .unwrap()
+diff --git a/src/config/windows_session.rs b/src/config/windows_session.rs
+new file mode 100644
+index 0000000..98a1759
+--- /dev/null
++++ b/src/config/windows_session.rs
+@@ -0,0 +1,165 @@
++//! IDS: several portable instances on one machine, one per Windows session
++//! (Terminal Server / RDS, fast user switching).
++//!
++//! Upstream allows a single instance per machine: named pipes are machine-wide
++//! and the ID comes from the MAC address, so every user gets the same one.
++
++use sha2::{Digest, Sha256};
++
++const SM_REMOTESESSION: i32 = 0x1000;
++
++/// IDs derived from the MAC address are masked with 0x1FFFFFFF.
++const MAC_ID_LIMIT: u64 = 0x2000_0000;
++/// Per-user IDs live in [600_000_000, 1_000_000_000): 9 digits, and disjoint
++/// from the MAC range (< 536_870_912) and from the random IDs that
++/// `Config::update_id()` generates (>= 1_000_000_000).
++const USER_ID_BASE: u64 = 600_000_000;
++const USER_ID_SPAN: u64 = 400_000_000;
++
++#[link(name = "kernel32")]
++extern "system" {
++    fn GetCurrentProcessId() -> u32;
++    fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
++}
++
++#[link(name = "user32")]
++extern "system" {
++    fn GetSystemMetrics(index: i32) -> i32;
++}
++
++fn current_session_id() -> Option<u32> {
++    let mut sid = 0u32;
++    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) } != 0 {
++        Some(sid)
++    } else {
++        None
++    }
++}
++
++fn is_remote_session() -> bool {
++    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
++}
++
++/// An installed build has a service in session 0 that talks to the user's
++/// session over these pipes, so it must keep the machine-wide names.
++fn is_under_any(exe: &str, dirs: &[String]) -> bool {
++    let exe = exe.to_lowercase();
++    dirs.iter().any(|dir| {
++        let dir = dir.trim_end_matches('\\').to_lowercase();
++        !dir.is_empty() && exe.starts_with(&format!("{}\\", dir))
++    })
++}
++
++fn is_installed_location() -> bool {
++    let exe = match std::env::current_exe() {
++        Ok(exe) => exe.to_string_lossy().to_string(),
++        Err(_) => return false,
++    };
++    let dirs: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
++        .iter()
++        .filter_map(|name| std::env::var(name).ok())
++        .collect();
++    is_under_any(&exe, &dirs)
++}
++
++/// Pipe name component for the current session, empty for installed builds.
++pub(super) fn pipe_scope() -> &'static str {
++    static SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    SCOPE.get_or_init(|| {
++        if is_installed_location() {
++            return String::new();
++        }
++        match current_session_id() {
++            Some(sid) => format!("s{}\\", sid),
++            None => String::new(),
++        }
++    })
++}
++
++fn user_id_from(parts: &[&[u8]]) -> u64 {
++    let mut hasher = Sha256::new();
++    for part in parts {
++        // Length prefix, so that ("ab", "c") and ("a", "bc") differ.
++        hasher.update((part.len() as u64).to_le_bytes());
++        hasher.update(part);
++    }
++    let digest = hasher.finalize();
++    let mut n = 0u64;
++    for b in digest.iter().take(8) {
++        n = (n << 8) | (*b as u64);
++    }
++    USER_ID_BASE + n % USER_ID_SPAN
++}
++
++/// ID for the current Windows user on this machine. `None` out of remote
++/// sessions: there the MAC based ID is kept, so ordinary PCs do not change.
++pub(super) fn per_user_id() -> Option<String> {
++    if !is_remote_session() || is_installed_location() {
++        return None;
++    }
++    let env = |name: &str| std::env::var(name).unwrap_or_default().to_lowercase();
++    let user = env("USERNAME");
++    if user.is_empty() {
++        return None;
++    }
++    let id = user_id_from(&[
++        &crate::get_uuid(),
++        env("COMPUTERNAME").as_bytes(),
++        env("USERDOMAIN").as_bytes(),
++        user.as_bytes(),
++    ]);
++    Some(id.to_string())
++}
++
++/// Whether a stored ID is the machine-wide one, shared by all the users.
++pub(super) fn is_machine_id(id: &str) -> bool {
++    id.parse::<u64>().map(|n| n < MAC_ID_LIMIT).unwrap_or(false)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn user_ids_are_stable_distinct_and_in_range() {
++        let id = |user: &str| user_id_from(&[b"uid", b"srv", b"dom", user.as_bytes()]);
++        assert_eq!(id("ana"), id("ana"));
++        let mut seen = std::collections::HashSet::new();
++        for i in 0..500 {
++            let n = id(&format!("user{}", i));
++            assert!((USER_ID_BASE..1_000_000_000).contains(&n));
++            assert!(!is_machine_id(&n.to_string()));
++            assert!(seen.insert(n));
++        }
++        assert_ne!(user_id_from(&[b"ab", b"c"]), user_id_from(&[b"a", b"bc"]));
++    }
++
++    #[test]
++    fn machine_ids() {
++        assert!(is_machine_id("5421051"));
++        assert!(is_machine_id("536870911"));
++        assert!(!is_machine_id("536870912"));
++        assert!(!is_machine_id("1234567890"));
++        assert!(!is_machine_id("hostname"));
++        assert!(!is_machine_id(""));
++    }
++
++    #[test]
++    fn installed_locations() {
++        let dirs = vec!["C:\\Program Files".to_owned(), String::new()];
++        assert!(is_under_any("c:\\program files\\App\\App.exe", &dirs));
++        assert!(!is_under_any("C:\\Program Files2\\App.exe", &dirs));
++        assert!(!is_under_any(
++            "C:\\Users\\ana\\AppData\\Local\\App\\App.exe",
++            &dirs
++        ));
++    }
++
++    #[test]
++    fn pipe_scope_has_the_session() {
++        assert_eq!(
++            pipe_scope(),
++            format!("s{}\\", current_session_id().unwrap())
++        );
++    }
++}

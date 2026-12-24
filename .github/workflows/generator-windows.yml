@@ -142,6 +142,17 @@ jobs:
           repository: rustdesk/rustdesk
           submodules: recursive
 
+      # IDS: una instancia por sesion de Windows (Terminal Server). Va antes de
+      # los sed de mas abajo y sin continue-on-error: si no aplica, no se compila.
+      - name: IDS multisesion
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o ids-multisesion.diff "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/multisesion.diff"
+          git -C libs/hbb_common apply --verbose "$PWD/ids-multisesion.diff"
+          rm ids-multisesion.diff
+          grep -q "windows_session::pipe_scope" libs/hbb_common/src/config.rs
+
       - name: Restore bridge files
         uses: actions/download-artifact@master
         with:
